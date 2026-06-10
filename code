@@ -1,0 +1,368 @@
+#include <Arduino.h>
+#include "esp_camera.h"
+#include <WiFi.h>
+#include <WiFiClientSecure.h>
+#include <SPI.h>
+#include <MFRC522.h>
+#include <Preferences.h> 
+#include <ESP32Servo.h>  
+
+#define board_config_h
+#include "board_config.h"
+
+// Wi-Fi 
+const char *ssid = "testcam";
+const char *password = "08934****4";
+
+
+// Telegram 
+const String BOTtoken = "84****7914:AAHdcUqTVIYJwA0fOZVEgNSDQpBPbC_bGOA";
+const String CHATid   = "65****2004";
+
+
+// RFID 
+#define SAD_PIN 2
+#define RST_PIN 33 
+MFRC522 mfrc522(SAD_PIN, RST_PIN);
+
+#define MAX_CARDS 10                 
+
+volatile byte validCards[MAX_CARDS][4]; 
+volatile int totalCards = 1;                  
+
+Preferences preferences;
+
+
+// servo
+#define SERVO_PIN 15 
+Servo myServo;
+
+volatile bool enrollMode = false;
+volatile unsigned long enrollTimeout = 0;
+int lastUpdateId = 0;   
+
+//FreeRTOS
+TaskHandle_t TelegramTaskHandle = NULL;
+
+void startCameraServer();
+bool sendPhotoToTelegram();
+void sendTelegramText(String message);
+void checkTelegramCommands();
+void loadCardsFromFlash();
+void executeUnlock(); 
+
+// core 0
+void telegramTaskCode(void * pvParameters);
+
+void setup() {
+  Serial.begin(115200);
+  Serial.println();
+
+  // servo core1
+  ESP32PWM::allocateTimer(0); 
+  myServo.setPeriodHertz(50); 
+  myServo.attach(SERVO_PIN, 500, 2400); 
+  myServo.write(0); 
+  
+  delay(1000); 
+
+  
+  camera_config_t config;
+  config.ledc_channel = LEDC_CHANNEL_0;
+  config.ledc_timer = LEDC_TIMER_0;
+  config.pin_d0 = Y2_GPIO_NUM;
+  config.pin_d1 = Y3_GPIO_NUM;
+  config.pin_d2 = Y4_GPIO_NUM;
+  config.pin_d3 = Y5_GPIO_NUM;
+  config.pin_d4 = Y6_GPIO_NUM;
+  config.pin_d5 = Y7_GPIO_NUM;
+  config.pin_d6 = Y8_GPIO_NUM;
+  config.pin_d7 = Y9_GPIO_NUM;
+  config.pin_xclk = XCLK_GPIO_NUM;
+  config.pin_pclk = PCLK_GPIO_NUM;
+  config.pin_vsync = VSYNC_GPIO_NUM;
+  config.pin_href = HREF_GPIO_NUM;
+  config.pin_sccb_sda = SIOD_GPIO_NUM;
+  config.pin_sccb_scl = SIOC_GPIO_NUM;
+  config.pin_pwdn = PWDN_GPIO_NUM;
+  config.pin_reset = RESET_GPIO_NUM;
+  config.xclk_freq_hz = 20000000;
+  config.frame_size = FRAMESIZE_XGA; 
+  config.pixel_format = PIXFORMAT_JPEG;
+  config.grab_mode = CAMERA_GRAB_WHEN_EMPTY;
+  config.fb_location = CAMERA_FB_IN_PSRAM;
+  config.jpeg_quality = 10;
+  config.fb_count = 1;
+
+  esp_camera_init(&config);
+  sensor_t *s = esp_camera_sensor_get();
+  if (s->id.PID == OV3660_PID) s->set_vflip(s, 1);        
+
+  WiFi.begin(ssid, password);
+
+  int wifiAttempts = 0;
+  while (WiFi.status() != WL_CONNECTED && wifiAttempts < 20) { 
+    delay(500); 
+    Serial.print("."); 
+    wifiAttempts++;
+  }
+
+
+  if (WiFi.status() == WL_CONNECTED) {
+    Serial.println("\n[МРЕЖА] Успешно свързване с Wi-Fi!");
+    startCameraServer();
+  } else {
+    Serial.println("\n[МРЕЖА] Wi-Fi не бе намерен! Стартиране в ОФЛАЙН режим на автономност.");
+  }
+
+
+  // Инициализация на RFID 
+  SPI.begin(14, 12, 13, SAD_PIN); 
+  mfrc522.PCD_Init(); 
+
+  loadCardsFromFlash();
+
+  // core 0 tasks
+  xTaskCreatePinnedToCore(
+    telegramTaskCode,       
+    "TelegramTask",         
+    8192,                   
+    NULL,                   
+    1,                      
+    &TelegramTaskHandle,    
+    0                       
+  );
+
+  Serial.println("Системата за Смарт Достъп е ОНЛАЙН!");
+  sendTelegramText("Sistema%20v%20gotovnost!%20Karti:%20" + String(totalCards));
+}
+
+
+void loop() {
+  delay(10); 
+
+  if (enrollMode && millis() > enrollTimeout) {
+    enrollMode = false;
+    Serial.println("[РЕЖИМ ОБУЧЕНИЕ] Времето изтече.");
+    sendTelegramText("Vremeto%20za%20zapis%20izteche!");
+  }
+
+  if ( ! mfrc522.PICC_IsNewCardPresent()) return;
+  if ( ! mfrc522.PICC_ReadCardSerial()) return;
+
+  byte scannedUID[4];
+  for (byte i = 0; i < 4; i++) {
+    scannedUID[i] = mfrc522.uid.uidByte[i];
+  }
+
+  if (enrollMode) {
+    bool alreadyExists = false;
+    for (int i = 0; i < totalCards; i++) {
+      if (scannedUID[0] == validCards[i][0] &&
+          scannedUID[1] == validCards[i][1] &&
+          scannedUID[2] == validCards[i][2] &&
+          scannedUID[3] == validCards[i][3]) {
+        alreadyExists = true;
+        break;
+      }
+    }
+
+    if (alreadyExists) {
+      Serial.println("[NVS СИСТЕМА] Картата вече съществува.");
+      sendTelegramText("Greshka:%20Tazi%20karta%20veche%20e%20zapisana!");
+      enrollMode = false;
+      mfrc522.PICC_HaltA();
+      return;
+    }
+
+    if (totalCards < MAX_CARDS) {
+      for (byte i = 0; i < 4; i++) {
+        validCards[totalCards][i] = scannedUID[i];
+      }
+
+      preferences.begin("security", false); 
+      String key = "c" + String(totalCards); 
+      preferences.putBytes(key.c_str(), scannedUID, (size_t)4); 
+      
+      totalCards++;
+      preferences.putInt("total", totalCards); 
+      preferences.end(); 
+
+      enrollMode = false; 
+      Serial.println("[NVS СИСТЕМА] Записана успешно!");
+      sendTelegramText("Uspeshno%20dobavena%20karta!");
+    }
+    mfrc522.PICC_HaltA();
+    return;
+  }
+
+  bool accessGranted = false;
+  for (int i = 0; i < totalCards; i++) {
+    if (scannedUID[0] == validCards[i][0] &&
+        scannedUID[1] == validCards[i][1] &&
+        scannedUID[2] == validCards[i][2] &&
+        scannedUID[3] == validCards[i][3]) {
+      accessGranted = true;
+      break;
+    }
+  }
+
+  if (accessGranted) {
+    Serial.println("[ДОСТЪП РАЗРЕШЕН] Добре дошли!");
+    executeUnlock(); 
+  } else {
+    Serial.println("[ДОСТЪП ОТКАЗАН] Непозната карта!");
+    sendPhotoToTelegram();
+  }
+  
+  mfrc522.PICC_HaltA();
+}
+
+//telegram core0
+void telegramTaskCode(void * pvParameters) {
+  
+  for(;;) {
+    checkTelegramCommands();
+    vTaskDelay(3000 / portTICK_PERIOD_MS); 
+  }
+}
+
+void executeUnlock() {
+  Serial.println("Отключване...");
+  myServo.write(90);  
+  delay(5000); 
+  Serial.println("Автоматично заключване.");
+  myServo.write(0);   
+}
+
+void loadCardsFromFlash() {
+  preferences.begin("security", false); 
+  totalCards = preferences.getInt("total", 1); 
+
+  validCards[0][0] = 0xA3; 
+  validCards[0][1] = 0x8D; 
+  validCards[0][2] = 0x13; 
+  validCards[0][3] = 0x1B;
+
+  for (int i = 1; i < totalCards; i++) {
+    String key = "c" + String(i);
+    preferences.getBytes(key.c_str(), (byte*)validCards[i], 4);
+  }
+  preferences.end(); 
+}
+
+void checkTelegramCommands() {
+  WiFiClientSecure client;
+  client.setInsecure();
+  if (!client.connect("api.telegram.org", 443)) return;
+
+  String url = "/bot" + BOTtoken + "/getUpdates?limit=1&allowed_updates=[\"message\"]";
+  if (lastUpdateId != 0) url += "&offset=" + String(lastUpdateId + 1);
+
+  client.println("GET " + url + " HTTP/1.1");
+  client.println("Host: api.telegram.org");
+  client.println("Connection: close");
+  client.println();
+
+  String response = "";
+  while (client.connected() || client.available()) {
+    if (client.available()) response += (char)client.read();
+  }
+  client.stop();
+
+  int updateIdPos = response.indexOf("\"update_id\":");
+  if (updateIdPos >= 0) {
+    int endPos = response.indexOf(",", updateIdPos);
+    String idStr = response.substring(updateIdPos + 12, endPos);
+    lastUpdateId = idStr.toInt();
+
+    if (response.indexOf("\"text\":\"/addnew\"") >= 0) {
+      enrollMode = true;
+      enrollTimeout = millis() + 30000; 
+      sendTelegramText("Rezhim%20na%20obuchenie%20aktiven!%20Dobliji%20novata%20karta.");
+    }
+
+    if (response.indexOf("\"text\":\"/clear\"") >= 0) {
+      preferences.begin("security", false); 
+      preferences.clear();                  
+      preferences.end();                    
+      totalCards = 1;                       
+      sendTelegramText("Vsichki%20dopulnitelni%20karti%20bqha%20iztriti!");
+    }
+
+    if (response.indexOf("\"text\":\"/snap\"") >= 0) {
+      Serial.println("Потребителят поиска снимка . Заснемане...");
+      sendPhotoToTelegram();
+    }
+  }
+}
+
+void sendTelegramText(String message) {
+  WiFiClientSecure client;
+  client.setInsecure();
+  if (client.connect("api.telegram.org", 443)) {
+    client.println("GET /bot" + BOTtoken + "/sendMessage?chat_id=" + CHATid + "&text=" + message + " HTTP/1.1");
+    client.println("Host: api.telegram.org");
+    client.println("Connection: close");
+    client.println();
+    delay(50);
+    client.stop();
+  }
+}
+
+bool sendPhotoToTelegram() {
+  WiFiClientSecure client;
+  client.setInsecure();
+  if (!client.connect("api.telegram.org", 443)) return false;
+
+  pinMode(4, OUTPUT);
+  digitalWrite(4, HIGH);
+  delay(500);
+
+  for (int i = 0; i < 3; i++) {
+    camera_fb_t * dummy_fb = esp_camera_fb_get();
+    if (dummy_fb) {
+      esp_camera_fb_return(dummy_fb);
+      delay(100);
+    }
+  }
+
+  camera_fb_t * fb = esp_camera_fb_get();
+  if(!fb) {
+    digitalWrite(4, LOW);
+    return false;
+  }
+  digitalWrite(4, LOW);
+
+  String boundary = "ESP32CAM--Boundary";
+  String head = "--" + boundary + "\r\nContent-Disposition: form-data; name=\"chat_id\"\r\n\r\n" + CHATid + "\r\n" +
+                "--" + boundary + "\r\nContent-Disposition: form-data; name=\"caption\"\r\n\r\n Narushitel!\r\n" +
+                "--" + boundary + "\r\nContent-Disposition: form-data; name=\"photo\"; filename=\"intruder.jpg\"\r\nContent-Type: image/jpeg\r\n\r\n";
+  String tail = "\r\n--" + boundary + "--\r\n";
+  uint32_t totalLen = head.length() + fb->len + tail.length();
+
+  client.println("POST /bot" + BOTtoken + "/sendPhoto HTTP/1.1");
+  client.println("Host: api.telegram.org");
+  client.println("Content-Type: multipart/form-data; boundary=" + boundary);
+  client.println("Content-Length: " + String(totalLen));
+  client.println();
+
+  client.print(head);
+  uint8_t *fbBuf = fb->buf;
+  size_t fbLen = fb->len;
+  for (size_t n=0; n<fbLen; n+=1024) {
+    if (n+1024 < fbLen) { client.write(fbBuf, 1024); fbBuf += 1024; }
+    else if (fbLen%1024>0) { client.write(fbBuf, fbLen%1024); }
+  }
+  client.print(tail);
+  esp_camera_fb_return(fb);
+  
+  delay(500);
+  bool success = false;
+  while(client.available()){
+    String line = client.readStringUntil('\n');
+    if (line.indexOf("\"ok\":true") >= 0) success = true;
+  }
+  client.stop();
+  return success;
+}
